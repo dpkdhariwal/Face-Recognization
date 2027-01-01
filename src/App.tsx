@@ -2,10 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import * as tf from '@tensorflow/tfjs'
 import * as faceDetection from '@tensorflow-models/face-detection'
 import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detection'
-import { Camera, Check, CircleHelp, Cpu, Info, ScanFace, ShieldCheck, Sparkles, UserRound } from 'lucide-react'
+import { Camera, Check, CircleHelp, Cpu, Info, ScanFace, ShieldCheck, Sparkles, Target, Trash2, UserRound } from 'lucide-react'
 
 type Face = faceLandmarksDetection.Face
 type Descriptor = number[]
+type EnrolledUser = { id: string; name: string; descriptor: Descriptor; createdAt: number }
+
+const USERS_STORAGE_KEY = 'tensorface-enrolled-users'
 
 // Eye-distance normalization makes the descriptor much less sensitive to how
 // close the user is to the camera than bounding-box normalization does.
@@ -41,7 +44,7 @@ export default function App() {
   const faceDetectorRef = useRef<faceDetection.FaceDetector | null>(null)
   const detectorRef = useRef<faceLandmarksDetection.FaceLandmarksDetector | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
-  const enrolledRef = useRef<Descriptor | null>(null)
+  const selectedUserRef = useRef<EnrolledUser | null>(null)
   const descriptorHistoryRef = useRef<Descriptor[]>([])
   const animationRef = useRef<number | null>(null)
   const processingRef = useRef(false)
@@ -52,8 +55,23 @@ export default function App() {
   const [confidence, setConfidence] = useState(0)
   const [faceCount, setFaceCount] = useState(0)
   const [isRunning, setIsRunning] = useState(false)
-  const [isEnrolled, setIsEnrolled] = useState(false)
+  const [userName, setUserName] = useState('')
+  const [users, setUsers] = useState<EnrolledUser[]>(() => {
+    try {
+      const stored = localStorage.getItem(USERS_STORAGE_KEY)
+      return stored ? JSON.parse(stored) as EnrolledUser[] : []
+    } catch {
+      return []
+    }
+  })
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null)
   const [notice, setNotice] = useState('Start the camera to begin scanning.')
+
+  selectedUserRef.current = users.find((user) => user.id === selectedUserId) ?? null
+
+  useEffect(() => {
+    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users))
+  }, [users])
 
   useEffect(() => {
     let cancelled = false
@@ -126,17 +144,18 @@ export default function App() {
         return
       }
       descriptorHistoryRef.current = [...descriptorHistoryRef.current.slice(-4), current]
-      const matchDistance = enrolledRef.current ? distance(current, enrolledRef.current) : Number.POSITIVE_INFINITY
-      const similarity = enrolledRef.current ? Math.max(0, 1 - matchDistance / MATCH_THRESHOLD) : 0
-      const matched = Boolean(enrolledRef.current && matchDistance < MATCH_THRESHOLD)
-      setConfidence(Math.round((enrolledRef.current ? similarity : 0) * 100))
-      setRecognition(enrolledRef.current ? (matched ? 'Match found · Local profile' : 'Unknown face') : 'Face detected')
+      const selectedUser = selectedUserRef.current
+      const matchDistance = selectedUser ? distance(current, selectedUser.descriptor) : Number.POSITIVE_INFINITY
+      const similarity = selectedUser ? Math.max(0, 1 - matchDistance / MATCH_THRESHOLD) : 0
+      const matched = Boolean(selectedUser && matchDistance < MATCH_THRESHOLD)
+      setConfidence(Math.round((selectedUser ? similarity : 0) * 100))
+      setRecognition(selectedUser ? (matched ? `Match found · ${selectedUser.name}` : 'Unknown face') : 'Face detected')
       context.strokeStyle = matched ? '#63e6be' : '#7c8cff'
       context.lineWidth = 3
       context.strokeRect(box.xMin, box.yMin, box.width, box.height)
       context.fillStyle = matched ? '#63e6be' : '#7c8cff'
       context.font = '600 14px Inter, sans-serif'
-      context.fillText(matched ? 'MATCH' : enrolledRef.current ? 'UNKNOWN' : 'FACE', box.xMin + 10, box.yMin - 10)
+      context.fillText(matched ? 'MATCH' : selectedUser ? 'UNKNOWN' : 'FACE', box.xMin + 10, box.yMin - 10)
     } else {
       setRecognition('Waiting for a face')
       setConfidence(0)
@@ -198,16 +217,43 @@ export default function App() {
     }
   }
 
-  async function enrollFace() {
+  function makeUserId() {
+    return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`
+  }
+
+  function selectUser(user: EnrolledUser) {
+    setSelectedUserId(user.id)
+    setRecognition(`Detecting ${user.name}`)
+    setConfidence(0)
+    setNotice(`Looking for ${user.name} in the camera.`)
+  }
+
+  function deleteUser(id: string) {
+    const user = users.find((item) => item.id === id)
+    setUsers((current) => current.filter((item) => item.id !== id))
+    if (selectedUserId === id) {
+      setSelectedUserId(null)
+      setRecognition('Face detected')
+      setConfidence(0)
+    }
+    if (user) setNotice(`${user.name} removed from this browser.`)
+  }
+
+  function enrollFace() {
     const video = videoRef.current
     if (!video || !detectorRef.current || !isRunning) return setNotice('Start the camera before enrolling a profile.')
+    const name = userName.trim()
+    if (!name) return setNotice('Enter a name before enrolling this face.')
     const samples = descriptorHistoryRef.current
     if (samples.length === 0) return setNotice('No face found yet. Keep your face in frame and try again.')
     // Average recent live samples so a blink or a small head movement does
     // not become the only representation of the enrolled face.
-    enrolledRef.current = samples[0].map((_, index) => samples.reduce((sum, item) => sum + item[index], 0) / samples.length)
-    setIsEnrolled(true)
-    setNotice('Profile enrolled locally. Matching never leaves this browser tab.')
+    const enrolledDescriptor = samples[0].map((_, index) => samples.reduce((sum, item) => sum + item[index], 0) / samples.length)
+    const newUser: EnrolledUser = { id: makeUserId(), name, descriptor: enrolledDescriptor, createdAt: Date.now() }
+    setUsers((current) => [...current, newUser])
+    setSelectedUserId(newUser.id)
+    setUserName('')
+    setNotice(`${name} enrolled locally. Matching never leaves this browser.`)
   }
 
   useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), [])
@@ -231,8 +277,8 @@ export default function App() {
           <div className="camera-footer"><span><span className="green-dot" /> {faceCount ? `${faceCount} face${faceCount > 1 ? 's' : ''} in frame` : 'No face in frame'}</span><span>1280 × 720</span></div>
         </div>
         <aside className="side-column">
-          <div className="status-card"><div className="section-kicker">Recognition status <Info size={14} /></div><div className="recognition-row"><div className="avatar"><UserRound size={25} /></div><div><strong>{recognition}</strong><span>{isEnrolled ? 'Comparing with enrolled profile' : 'No profile enrolled yet'}</span></div><div className="confidence"><b>{confidence}%</b><span>confidence</span></div></div><div className="progress"><span style={{ width: `${confidence}%` }} /></div></div>
-          <div className="enroll-card"><div className="section-kicker">Local profile</div><h2>Train the demo</h2><p>Enroll one face to see the local matcher identify it in real time.</p><button className="secondary-button" onClick={() => void enrollFace()}><Check size={17} /> {isEnrolled ? 'Re-enroll current face' : 'Enroll this face'}</button><div className="privacy-note"><ShieldCheck size={15} /><span>Landmarks are held in memory only and cleared on refresh.</span></div></div>
+          <div className="status-card"><div className="section-kicker">Recognition status <Info size={14} /></div><div className="recognition-row"><div className="avatar"><UserRound size={25} /></div><div><strong>{recognition}</strong><span>{selectedUserRef.current ? `Comparing with ${selectedUserRef.current.name}` : 'Select an enrolled user to detect'}</span></div><div className="confidence"><b>{confidence}%</b><span>confidence</span></div></div><div className="progress"><span style={{ width: `${confidence}%` }} /></div></div>
+          <div className="enroll-card"><div className="section-kicker">Local profiles</div><h2>Enroll a user</h2><p>Save face landmarks locally, then select a user to detect them.</p><input className="name-input" value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="User name" aria-label="User name" /><button className="secondary-button" onClick={enrollFace}><Check size={17} /> Enroll this face</button><div className="user-list">{users.length === 0 ? <small className="empty-users">No enrolled users yet.</small> : users.map((user) => <div className={`user-item${selectedUserId === user.id ? ' selected' : ''}`} key={user.id}><div className="user-info"><UserRound size={15} /><strong>{user.name}</strong></div><div className="user-actions"><button className="detect-button" onClick={() => selectUser(user)}><Target size={14} /> Detect</button><button className="delete-button" onClick={() => deleteUser(user.id)} aria-label={`Delete ${user.name}`}><Trash2 size={14} /></button></div></div>)}</div><div className="privacy-note"><ShieldCheck size={15} /><span>Profiles are stored in this browser only.</span></div></div>
           <div className="how-card"><div className="section-kicker">How it works</div><div className="step"><span>01</span><div><strong>Detect</strong><small>MediaPipe Face Mesh finds landmarks.</small></div></div><div className="step"><span>02</span><div><strong>Enroll</strong><small>A normalized descriptor stays local.</small></div></div><div className="step"><span>03</span><div><strong>Match</strong><small>Live landmarks are compared on-device.</small></div></div></div>
         </aside>
       </section>
