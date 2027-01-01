@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import * as tf from '@tensorflow/tfjs'
+import * as faceDetection from '@tensorflow-models/face-detection'
 import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detection'
 import { Camera, Check, CircleHelp, Cpu, Info, ScanFace, ShieldCheck, Sparkles, UserRound } from 'lucide-react'
 
@@ -37,6 +38,7 @@ function distance(a: Descriptor, b: Descriptor): number {
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const faceDetectorRef = useRef<faceDetection.FaceDetector | null>(null)
   const detectorRef = useRef<faceLandmarksDetection.FaceLandmarksDetector | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const enrolledRef = useRef<Descriptor | null>(null)
@@ -56,18 +58,25 @@ export default function App() {
     let cancelled = false
     async function loadModel() {
       await tf.ready()
+      const faceDetector = await faceDetection.createDetector(
+        faceDetection.SupportedModels.MediaPipeFaceDetector,
+        { runtime: 'tfjs', maxFaces: 1 },
+      )
       const detector = await faceLandmarksDetection.createDetector(
         faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
         { runtime: 'tfjs', refineLandmarks: true, maxFaces: 1 },
       )
       if (!cancelled) {
+        faceDetectorRef.current = faceDetector
         detectorRef.current = detector
         setModelStatus('TensorFlow.js ready')
       }
+      else faceDetector.dispose()
     }
     loadModel().catch(() => setModelStatus('Model failed to load'))
     return () => {
       cancelled = true
+      faceDetectorRef.current?.dispose()
       detectorRef.current?.dispose()
     }
   }, [])
@@ -76,8 +85,9 @@ export default function App() {
     if (loopId !== loopIdRef.current) return
     const video = videoRef.current
     const canvas = canvasRef.current
+    const faceDetector = faceDetectorRef.current
     const detector = detectorRef.current
-    if (!video || !canvas || !detector || video.readyState < 2) {
+    if (!video || !canvas || !faceDetector || !detector || video.readyState < 2) {
       animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
       return
     }
@@ -93,9 +103,9 @@ export default function App() {
       processingRef.current = false
       return
     }
-    let faces: Face[]
+    let detectedFaces: faceDetection.Face[]
     try {
-      faces = await detector.estimateFaces(video, { flipHorizontal: false })
+      detectedFaces = await faceDetector.estimateFaces(video, { flipHorizontal: false })
     } catch {
       processingRef.current = false
       if (loopId === loopIdRef.current) setNotice('Face detection failed. Try restarting the camera.')
@@ -104,11 +114,16 @@ export default function App() {
     processingRef.current = false
     if (loopId !== loopIdRef.current) return
     context.clearRect(0, 0, canvas.width, canvas.height)
-    setFaceCount(faces.length)
-    if (faces[0]) {
-      const face = faces[0]
+    setFaceCount(detectedFaces.length)
+    if (detectedFaces[0]) {
+      const face = detectedFaces[0]
       const box = face.box
-      const current = descriptor(face)
+      const landmarkFaces = await detector.estimateFaces(video, { flipHorizontal: false })
+      const current = landmarkFaces[0] ? descriptor(landmarkFaces[0]) : null
+      if (!current) {
+        animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
+        return
+      }
       const matchDistance = enrolledRef.current ? distance(current, enrolledRef.current) : Number.POSITIVE_INFINITY
       const similarity = enrolledRef.current ? Math.max(0, 1 - matchDistance / MATCH_THRESHOLD) : 0
       const matched = Boolean(enrolledRef.current && matchDistance < MATCH_THRESHOLD)
