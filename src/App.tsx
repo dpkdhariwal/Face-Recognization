@@ -70,7 +70,11 @@ export default function App() {
   selectedUserRef.current = users.find((user) => user.id === selectedUserId) ?? null
 
   useEffect(() => {
-    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users))
+    try {
+      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users))
+    } catch {
+      setNotice('Browser storage is unavailable. Profiles cannot be saved after refresh.')
+    }
   }, [users])
 
   useEffect(() => {
@@ -92,7 +96,10 @@ export default function App() {
       }
       else faceDetector.dispose()
     }
-    loadModel().catch(() => setModelStatus('Model failed to load'))
+    loadModel().catch(() => {
+      setModelStatus('Model failed to load')
+      setNotice('Face model failed to load. Refresh the page and try again.')
+    })
     return () => {
       cancelled = true
       faceDetectorRef.current?.dispose()
@@ -137,7 +144,14 @@ export default function App() {
     if (detectedFaces[0]) {
       const face = detectedFaces[0]
       const box = face.box
-      const landmarkFaces = await detector.estimateFaces(video, { flipHorizontal: false })
+      let landmarkFaces: Face[]
+      try {
+        landmarkFaces = await detector.estimateFaces(video, { flipHorizontal: false })
+      } catch {
+        if (loopId === loopIdRef.current) setNotice('Landmark detection failed. Keep the camera steady and try again.')
+        animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
+        return
+      }
       const current = landmarkFaces[0] ? descriptor(landmarkFaces[0]) : null
       if (!current) {
         animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
@@ -155,7 +169,8 @@ export default function App() {
       context.strokeRect(box.xMin, box.yMin, box.width, box.height)
       context.fillStyle = matched ? '#63e6be' : '#7c8cff'
       context.font = '600 14px Inter, sans-serif'
-      context.fillText(matched ? 'MATCH' : selectedUser ? 'UNKNOWN' : 'FACE', box.xMin + 10, box.yMin - 10)
+      const overlayLabel = selectedUser ? (matched ? selectedUser.name : `UNKNOWN · ${selectedUser.name}`) : 'FACE'
+      context.fillText(overlayLabel, box.xMin + 10, box.yMin - 10)
     } else {
       setRecognition('Waiting for a face')
       setConfidence(0)
@@ -239,18 +254,29 @@ export default function App() {
     if (user) setNotice(`${user.name} removed from this browser.`)
   }
 
-  function enrollFace() {
+  async function enrollFace() {
     const video = videoRef.current
     if (!video || !detectorRef.current || !isRunning) return setNotice('Start the camera before enrolling a profile.')
     const name = userName.trim()
     if (!name) return setNotice('Enter a name before enrolling this face.')
+    setNotice(`Capturing ${name}'s face. Hold still for a moment...`)
+    const startedAt = Date.now()
+    while (descriptorHistoryRef.current.length === 0 && Date.now() - startedAt < 2500) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 100))
+    }
     const samples = descriptorHistoryRef.current
-    if (samples.length === 0) return setNotice('No face found yet. Keep your face in frame and try again.')
+    if (samples.length === 0) return setNotice('No face landmarks captured. Center your face and try again.')
     // Average recent live samples so a blink or a small head movement does
     // not become the only representation of the enrolled face.
     const enrolledDescriptor = samples[0].map((_, index) => samples.reduce((sum, item) => sum + item[index], 0) / samples.length)
     const newUser: EnrolledUser = { id: makeUserId(), name, descriptor: enrolledDescriptor, createdAt: Date.now() }
-    setUsers((current) => [...current, newUser])
+    const nextUsers = [...users, newUser]
+    try {
+      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(nextUsers))
+    } catch {
+      return setNotice('Could not save this profile. Browser storage may be blocked or full.')
+    }
+    setUsers(nextUsers)
     setSelectedUserId(newUser.id)
     setUserName('')
     setNotice(`${name} enrolled locally. Matching never leaves this browser.`)
@@ -278,7 +304,7 @@ export default function App() {
         </div>
         <aside className="side-column">
           <div className="status-card"><div className="section-kicker">Recognition status <Info size={14} /></div><div className="recognition-row"><div className="avatar"><UserRound size={25} /></div><div><strong>{recognition}</strong><span>{selectedUserRef.current ? `Comparing with ${selectedUserRef.current.name}` : 'Select an enrolled user to detect'}</span></div><div className="confidence"><b>{confidence}%</b><span>confidence</span></div></div><div className="progress"><span style={{ width: `${confidence}%` }} /></div></div>
-          <div className="enroll-card"><div className="section-kicker">Local profiles</div><h2>Enroll a user</h2><p>Save face landmarks locally, then select a user to detect them.</p><input className="name-input" value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="User name" aria-label="User name" /><button className="secondary-button" onClick={enrollFace}><Check size={17} /> Enroll this face</button><div className="user-list">{users.length === 0 ? <small className="empty-users">No enrolled users yet.</small> : users.map((user) => <div className={`user-item${selectedUserId === user.id ? ' selected' : ''}`} key={user.id}><div className="user-info"><UserRound size={15} /><strong>{user.name}</strong></div><div className="user-actions"><button className="detect-button" onClick={() => selectUser(user)}><Target size={14} /> Detect</button><button className="delete-button" onClick={() => deleteUser(user.id)} aria-label={`Delete ${user.name}`}><Trash2 size={14} /></button></div></div>)}</div><div className="privacy-note"><ShieldCheck size={15} /><span>Profiles are stored in this browser only.</span></div></div>
+          <div className="enroll-card"><div className="section-kicker">Local profiles</div><h2>Enroll a user</h2><p>Save face landmarks locally, then select a user to detect them.</p><input className="name-input" value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="User name" aria-label="User name" /><button className="secondary-button" onClick={() => void enrollFace()}><Check size={17} /> Enroll this face</button><div className="user-list">{users.length === 0 ? <small className="empty-users">No enrolled users yet.</small> : users.map((user) => <div className={`user-item${selectedUserId === user.id ? ' selected' : ''}`} key={user.id}><div className="user-info"><UserRound size={15} /><strong>{user.name}</strong></div><div className="user-actions"><button className="detect-button" onClick={() => selectUser(user)}><Target size={14} /> Detect</button><button className="delete-button" onClick={() => deleteUser(user.id)} aria-label={`Delete ${user.name}`}><Trash2 size={14} /></button></div></div>)}</div><div className="privacy-note"><ShieldCheck size={15} /><span>Profiles are stored in this browser only.</span></div></div>
           <div className="how-card"><div className="section-kicker">How it works</div><div className="step"><span>01</span><div><strong>Detect</strong><small>MediaPipe Face Mesh finds landmarks.</small></div></div><div className="step"><span>02</span><div><strong>Enroll</strong><small>A normalized descriptor stays local.</small></div></div><div className="step"><span>03</span><div><strong>Match</strong><small>Live landmarks are compared on-device.</small></div></div></div>
         </aside>
       </section>
