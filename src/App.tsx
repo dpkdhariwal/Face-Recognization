@@ -6,19 +6,25 @@ import { Camera, Check, CircleHelp, Cpu, Info, ScanFace, ShieldCheck, Sparkles, 
 type Face = faceLandmarksDetection.Face
 type Descriptor = number[]
 
-const MATCH_THRESHOLD = 0.18
+// Eye-distance normalization makes the descriptor much less sensitive to how
+// close the user is to the camera than bounding-box normalization does.
+const MATCH_THRESHOLD = 0.16
 
 function descriptor(face: Face): Descriptor {
   const points = face.keypoints
-  const xs = points.map((point) => point.x)
-  const ys = points.map((point) => point.y)
-  const minX = Math.min(...xs)
-  const maxX = Math.max(...xs)
-  const minY = Math.min(...ys)
-  const maxY = Math.max(...ys)
-  const width = Math.max(maxX - minX, 1)
-  const height = Math.max(maxY - minY, 1)
-  return points.flatMap((point) => [(point.x - minX) / width, (point.y - minY) / height])
+  // Stable MediaPipe Face Mesh landmarks: inner/outer eye corners.
+  const leftEye = points[133] && points[33] ? {
+    x: (points[133].x + points[33].x) / 2,
+    y: (points[133].y + points[33].y) / 2,
+  } : points[0]
+  const rightEye = points[362] && points[263] ? {
+    x: (points[362].x + points[263].x) / 2,
+    y: (points[362].y + points[263].y) / 2,
+  } : points[points.length - 1]
+  const centerX = (leftEye.x + rightEye.x) / 2
+  const centerY = (leftEye.y + rightEye.y) / 2
+  const scale = Math.max(Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y), 1)
+  return points.flatMap((point) => [(point.x - centerX) / scale, (point.y - centerY) / scale])
 }
 
 function distance(a: Descriptor, b: Descriptor): number {
@@ -35,6 +41,8 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null)
   const enrolledRef = useRef<Descriptor | null>(null)
   const animationRef = useRef<number | null>(null)
+  const processingRef = useRef(false)
+  const loopIdRef = useRef(0)
   const [modelStatus, setModelStatus] = useState('Loading model')
   const [cameraStatus, setCameraStatus] = useState('Camera is off')
   const [recognition, setRecognition] = useState('Waiting for a face')
@@ -64,27 +72,46 @@ export default function App() {
     }
   }, [])
 
-  const drawFrame = useCallback(async () => {
+  const drawFrame = useCallback(async (loopId: number) => {
+    if (loopId !== loopIdRef.current) return
     const video = videoRef.current
     const canvas = canvasRef.current
     const detector = detectorRef.current
     if (!video || !canvas || !detector || video.readyState < 2) {
-      animationRef.current = requestAnimationFrame(() => void drawFrame())
+      animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
       return
     }
+    if (processingRef.current) {
+      animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
+      return
+    }
+    processingRef.current = true
     canvas.width = video.videoWidth
     canvas.height = video.videoHeight
     const context = canvas.getContext('2d')
-    if (!context) return
-    const faces = await detector.estimateFaces(video, { flipHorizontal: false })
+    if (!context) {
+      processingRef.current = false
+      return
+    }
+    let faces: Face[]
+    try {
+      faces = await detector.estimateFaces(video, { flipHorizontal: false })
+    } catch {
+      processingRef.current = false
+      if (loopId === loopIdRef.current) setNotice('Face detection failed. Try restarting the camera.')
+      return
+    }
+    processingRef.current = false
+    if (loopId !== loopIdRef.current) return
     context.clearRect(0, 0, canvas.width, canvas.height)
     setFaceCount(faces.length)
     if (faces[0]) {
       const face = faces[0]
       const box = face.box
       const current = descriptor(face)
-      const similarity = enrolledRef.current ? Math.max(0, 1 - distance(current, enrolledRef.current) / MATCH_THRESHOLD) : 0
-      const matched = Boolean(enrolledRef.current && distance(current, enrolledRef.current) < MATCH_THRESHOLD)
+      const matchDistance = enrolledRef.current ? distance(current, enrolledRef.current) : Number.POSITIVE_INFINITY
+      const similarity = enrolledRef.current ? Math.max(0, 1 - matchDistance / MATCH_THRESHOLD) : 0
+      const matched = Boolean(enrolledRef.current && matchDistance < MATCH_THRESHOLD)
       setConfidence(Math.round((enrolledRef.current ? similarity : 0) * 100))
       setRecognition(enrolledRef.current ? (matched ? 'Match found · Local profile' : 'Unknown face') : 'Face detected')
       context.strokeStyle = matched ? '#63e6be' : '#7c8cff'
@@ -97,15 +124,19 @@ export default function App() {
       setRecognition('Waiting for a face')
       setConfidence(0)
     }
-    animationRef.current = requestAnimationFrame(() => void drawFrame())
+    animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
   }, [])
 
   async function toggleCamera() {
     if (isRunning) {
+      loopIdRef.current += 1
       if (animationRef.current) cancelAnimationFrame(animationRef.current)
       streamRef.current?.getTracks().forEach((track) => track.stop())
       if (videoRef.current) videoRef.current.srcObject = null
       setIsRunning(false)
+      setFaceCount(0)
+      setRecognition('Waiting for a face')
+      setConfidence(0)
       setCameraStatus('Camera is off')
       setNotice('Camera paused. Your enrolled profile stays on this device.')
       return
@@ -115,24 +146,59 @@ export default function App() {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false })
       streamRef.current = stream
       if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
+        const video = videoRef.current
+        video.srcObject = stream
+        await video.play()
+        if (video.videoWidth === 0) {
+          await new Promise<void>((resolve, reject) => {
+            const onLoaded = () => {
+              video.removeEventListener('loadedmetadata', onLoaded)
+              resolve()
+            }
+            video.addEventListener('loadedmetadata', onLoaded, { once: true })
+            window.setTimeout(() => {
+              video.removeEventListener('loadedmetadata', onLoaded)
+              reject(new Error('Camera video metadata did not load'))
+            }, 5000)
+          })
+        }
       }
       setIsRunning(true)
       setCameraStatus('Live camera')
       setNotice('Look at the camera, then enroll this face as a local profile.')
-      void drawFrame()
-    } catch {
-      setNotice('Camera permission was denied or no camera is available.')
+      loopIdRef.current += 1
+      void drawFrame(loopIdRef.current)
+    } catch (error) {
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      streamRef.current = null
+      const name = error instanceof DOMException ? error.name : ''
+      setNotice(name === 'NotAllowedError'
+        ? 'Camera permission was blocked. Allow camera access, then try again.'
+        : name === 'NotFoundError'
+          ? 'No camera was found. Connect a webcam, then try again.'
+          : 'Camera could not start. Check browser permissions and try again.')
     }
   }
 
   async function enrollFace() {
     const video = videoRef.current
     if (!video || !detectorRef.current || !isRunning) return setNotice('Start the camera before enrolling a profile.')
-    const faces = await detectorRef.current.estimateFaces(video, { flipHorizontal: false })
+    let faces: Face[]
+    try {
+      faces = await detectorRef.current.estimateFaces(video, { flipHorizontal: false })
+    } catch {
+      return setNotice('Face detection failed. Try restarting the camera.')
+    }
     if (!faces[0]) return setNotice('No face found. Move into the frame and try again.')
-    enrolledRef.current = descriptor(faces[0])
+    // Average a few samples so a blink or a small head movement does not
+    // become the only representation of the enrolled face.
+    const samples = [descriptor(faces[0])]
+    for (let sample = 0; sample < 2; sample += 1) {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      const nextFaces = await detectorRef.current!.estimateFaces(video, { flipHorizontal: false })
+      if (nextFaces[0]) samples.push(descriptor(nextFaces[0]))
+    }
+    enrolledRef.current = samples[0].map((_, index) => samples.reduce((sum, item) => sum + item[index], 0) / samples.length)
     setIsEnrolled(true)
     setNotice('Profile enrolled locally. Matching never leaves this browser tab.')
   }
