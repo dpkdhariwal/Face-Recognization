@@ -1,0 +1,22 @@
+node_modules
+# Root-level node_modules
+node_modules/
+
+# Ignore node_modules in all sub-packages
+**/node_modules/
+Build/**
+
+# Root-level node_modules
+node_modules/**
+
+node_modules/.vite/
+
+
+**/node_modules/.vite/
+dist/
+
+# dotenv environment variable files
+.env
+.env.*
+!.env.example
+

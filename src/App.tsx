@@ -1,0 +1,169 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import * as tf from '@tensorflow/tfjs'
+import * as faceLandmarksDetection from '@tensorflow-models/face-landmarks-detection'
+import { Camera, Check, CircleHelp, Cpu, Info, ScanFace, ShieldCheck, Sparkles, UserRound } from 'lucide-react'
+
+type Face = faceLandmarksDetection.Face
+type Descriptor = number[]
+
+const MATCH_THRESHOLD = 0.18
+
+function descriptor(face: Face): Descriptor {
+  const points = face.keypoints
+  const xs = points.map((point) => point.x)
+  const ys = points.map((point) => point.y)
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs)
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const width = Math.max(maxX - minX, 1)
+  const height = Math.max(maxY - minY, 1)
+  return points.flatMap((point) => [(point.x - minX) / width, (point.y - minY) / height])
+}
+
+function distance(a: Descriptor, b: Descriptor): number {
+  const length = Math.min(a.length, b.length)
+  let sum = 0
+  for (let index = 0; index < length; index += 1) sum += (a[index] - b[index]) ** 2
+  return Math.sqrt(sum / length)
+}
+
+export default function App() {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const detectorRef = useRef<faceLandmarksDetection.FaceLandmarksDetector | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const enrolledRef = useRef<Descriptor | null>(null)
+  const animationRef = useRef<number | null>(null)
+  const [modelStatus, setModelStatus] = useState('Loading model')
+  const [cameraStatus, setCameraStatus] = useState('Camera is off')
+  const [recognition, setRecognition] = useState('Waiting for a face')
+  const [confidence, setConfidence] = useState(0)
+  const [faceCount, setFaceCount] = useState(0)
+  const [isRunning, setIsRunning] = useState(false)
+  const [isEnrolled, setIsEnrolled] = useState(false)
+  const [notice, setNotice] = useState('Start the camera to begin scanning.')
+
+  useEffect(() => {
+    let cancelled = false
+    async function loadModel() {
+      await tf.ready()
+      const detector = await faceLandmarksDetection.createDetector(
+        faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
+        { runtime: 'tfjs', refineLandmarks: true, maxFaces: 1 },
+      )
+      if (!cancelled) {
+        detectorRef.current = detector
+        setModelStatus('TensorFlow.js ready')
+      }
+    }
+    loadModel().catch(() => setModelStatus('Model failed to load'))
+    return () => {
+      cancelled = true
+      detectorRef.current?.dispose()
+    }
+  }, [])
+
+  const drawFrame = useCallback(async () => {
+    const video = videoRef.current
+    const canvas = canvasRef.current
+    const detector = detectorRef.current
+    if (!video || !canvas || !detector || video.readyState < 2) {
+      animationRef.current = requestAnimationFrame(() => void drawFrame())
+      return
+    }
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    const context = canvas.getContext('2d')
+    if (!context) return
+    const faces = await detector.estimateFaces(video, { flipHorizontal: false })
+    context.clearRect(0, 0, canvas.width, canvas.height)
+    setFaceCount(faces.length)
+    if (faces[0]) {
+      const face = faces[0]
+      const box = face.box
+      const current = descriptor(face)
+      const similarity = enrolledRef.current ? Math.max(0, 1 - distance(current, enrolledRef.current) / MATCH_THRESHOLD) : 0
+      const matched = Boolean(enrolledRef.current && distance(current, enrolledRef.current) < MATCH_THRESHOLD)
+      setConfidence(Math.round((enrolledRef.current ? similarity : 0) * 100))
+      setRecognition(enrolledRef.current ? (matched ? 'Match found · Local profile' : 'Unknown face') : 'Face detected')
+      context.strokeStyle = matched ? '#63e6be' : '#7c8cff'
+      context.lineWidth = 3
+      context.strokeRect(box.xMin, box.yMin, box.width, box.height)
+      context.fillStyle = matched ? '#63e6be' : '#7c8cff'
+      context.font = '600 14px Inter, sans-serif'
+      context.fillText(matched ? 'MATCH' : enrolledRef.current ? 'UNKNOWN' : 'FACE', box.xMin + 10, box.yMin - 10)
+    } else {
+      setRecognition('Waiting for a face')
+      setConfidence(0)
+    }
+    animationRef.current = requestAnimationFrame(() => void drawFrame())
+  }, [])
+
+  async function toggleCamera() {
+    if (isRunning) {
+      if (animationRef.current) cancelAnimationFrame(animationRef.current)
+      streamRef.current?.getTracks().forEach((track) => track.stop())
+      if (videoRef.current) videoRef.current.srcObject = null
+      setIsRunning(false)
+      setCameraStatus('Camera is off')
+      setNotice('Camera paused. Your enrolled profile stays on this device.')
+      return
+    }
+    if (!detectorRef.current) return setNotice('The TensorFlow.js model is still loading.')
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 1280, height: 720 }, audio: false })
+      streamRef.current = stream
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+        await videoRef.current.play()
+      }
+      setIsRunning(true)
+      setCameraStatus('Live camera')
+      setNotice('Look at the camera, then enroll this face as a local profile.')
+      void drawFrame()
+    } catch {
+      setNotice('Camera permission was denied or no camera is available.')
+    }
+  }
+
+  async function enrollFace() {
+    const video = videoRef.current
+    if (!video || !detectorRef.current || !isRunning) return setNotice('Start the camera before enrolling a profile.')
+    const faces = await detectorRef.current.estimateFaces(video, { flipHorizontal: false })
+    if (!faces[0]) return setNotice('No face found. Move into the frame and try again.')
+    enrolledRef.current = descriptor(faces[0])
+    setIsEnrolled(true)
+    setNotice('Profile enrolled locally. Matching never leaves this browser tab.')
+  }
+
+  useEffect(() => () => streamRef.current?.getTracks().forEach((track) => track.stop()), [])
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand"><span className="brand-mark"><ScanFace size={21} /></span><span>Tensor<span className="accent">Face</span></span></div>
+        <div className="topbar-note"><span className="pulse" /> Browser-only demo <span className="divider" /> v0.1</div>
+      </header>
+      <section className="hero">
+        <div className="eyebrow"><Sparkles size={15} /> TensorFlow.js playground</div>
+        <h1>Recognize faces.<br /><em>Respect privacy.</em></h1>
+        <p className="hero-copy">A minimal, local-first starter for building face recognition experiences with your webcam and TensorFlow.js.</p>
+        <div className="hero-actions"><button className="primary-button" onClick={() => void toggleCamera()}><Camera size={18} /> {isRunning ? 'Stop camera' : 'Start camera'}</button><span className="permission"><ShieldCheck size={15} /> Nothing is uploaded</span></div>
+      </section>
+      <section className="workspace-grid">
+        <div className="camera-card">
+          <div className="card-top"><span className="live-label"><span className={isRunning ? 'live-dot' : 'idle-dot'} /> {cameraStatus}</span><span className="model-label"><Cpu size={14} /> {modelStatus}</span></div>
+          <div className="camera-stage"><video ref={videoRef} muted playsInline /><canvas ref={canvasRef} /><div className="corner top-left" /><div className="corner top-right" /><div className="corner bottom-left" /><div className="corner bottom-right" />{!isRunning && <div className="empty-camera"><div className="camera-icon"><Camera size={28} /></div><strong>Camera preview</strong><span>Start your camera to detect a face</span></div>}</div>
+          <div className="camera-footer"><span><span className="green-dot" /> {faceCount ? `${faceCount} face${faceCount > 1 ? 's' : ''} in frame` : 'No face in frame'}</span><span>1280 × 720</span></div>
+        </div>
+        <aside className="side-column">
+          <div className="status-card"><div className="section-kicker">Recognition status <Info size={14} /></div><div className="recognition-row"><div className="avatar"><UserRound size={25} /></div><div><strong>{recognition}</strong><span>{isEnrolled ? 'Comparing with enrolled profile' : 'No profile enrolled yet'}</span></div><div className="confidence"><b>{confidence}%</b><span>confidence</span></div></div><div className="progress"><span style={{ width: `${confidence}%` }} /></div></div>
+          <div className="enroll-card"><div className="section-kicker">Local profile</div><h2>Train the demo</h2><p>Enroll one face to see the local matcher identify it in real time.</p><button className="secondary-button" onClick={() => void enrollFace()}><Check size={17} /> {isEnrolled ? 'Re-enroll current face' : 'Enroll this face'}</button><div className="privacy-note"><ShieldCheck size={15} /><span>Landmarks are held in memory only and cleared on refresh.</span></div></div>
+          <div className="how-card"><div className="section-kicker">How it works</div><div className="step"><span>01</span><div><strong>Detect</strong><small>MediaPipe Face Mesh finds landmarks.</small></div></div><div className="step"><span>02</span><div><strong>Enroll</strong><small>A normalized descriptor stays local.</small></div></div><div className="step"><span>03</span><div><strong>Match</strong><small>Live landmarks are compared on-device.</small></div></div></div>
+        </aside>
+      </section>
+      <footer><span><CircleHelp size={15} /> {notice}</span><span>Built with TensorFlow.js · No server required</span></footer>
+    </main>
+  )
+}
