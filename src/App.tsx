@@ -42,6 +42,7 @@ export default function App() {
   const detectorRef = useRef<faceLandmarksDetection.FaceLandmarksDetector | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const enrolledRef = useRef<Descriptor | null>(null)
+  const descriptorHistoryRef = useRef<Descriptor[]>([])
   const animationRef = useRef<number | null>(null)
   const processingRef = useRef(false)
   const loopIdRef = useRef(0)
@@ -124,6 +125,7 @@ export default function App() {
         animationRef.current = requestAnimationFrame(() => void drawFrame(loopId))
         return
       }
+      descriptorHistoryRef.current = [...descriptorHistoryRef.current.slice(-4), current]
       const matchDistance = enrolledRef.current ? distance(current, enrolledRef.current) : Number.POSITIVE_INFINITY
       const similarity = enrolledRef.current ? Math.max(0, 1 - matchDistance / MATCH_THRESHOLD) : 0
       const matched = Boolean(enrolledRef.current && matchDistance < MATCH_THRESHOLD)
@@ -152,6 +154,7 @@ export default function App() {
       setFaceCount(0)
       setRecognition('Waiting for a face')
       setConfidence(0)
+      descriptorHistoryRef.current = []
       setCameraStatus('Camera is off')
       setNotice('Camera paused. Your enrolled profile stays on this device.')
       return
@@ -198,21 +201,10 @@ export default function App() {
   async function enrollFace() {
     const video = videoRef.current
     if (!video || !detectorRef.current || !isRunning) return setNotice('Start the camera before enrolling a profile.')
-    let faces: Face[]
-    try {
-      faces = await detectorRef.current.estimateFaces(video, { flipHorizontal: false })
-    } catch {
-      return setNotice('Face detection failed. Try restarting the camera.')
-    }
-    if (!faces[0]) return setNotice('No face found. Move into the frame and try again.')
-    // Average a few samples so a blink or a small head movement does not
-    // become the only representation of the enrolled face.
-    const samples = [descriptor(faces[0])]
-    for (let sample = 0; sample < 2; sample += 1) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-      const nextFaces = await detectorRef.current!.estimateFaces(video, { flipHorizontal: false })
-      if (nextFaces[0]) samples.push(descriptor(nextFaces[0]))
-    }
+    const samples = descriptorHistoryRef.current
+    if (samples.length === 0) return setNotice('No face found yet. Keep your face in frame and try again.')
+    // Average recent live samples so a blink or a small head movement does
+    // not become the only representation of the enrolled face.
     enrolledRef.current = samples[0].map((_, index) => samples.reduce((sum, item) => sum + item[index], 0) / samples.length)
     setIsEnrolled(true)
     setNotice('Profile enrolled locally. Matching never leaves this browser tab.')
